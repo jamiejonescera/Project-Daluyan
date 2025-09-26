@@ -1,58 +1,70 @@
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
-import { calculateCost } from '@/utils/costCalculator';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { fetchCurrentMeralcoRate, saveRateToStorage, loadRateFromStorage } from '@/utils/rateService';
+import { fetchCommonAppliances } from '@/utils/applianceDatabase';
 
 export default function HomeScreen() {
-  const [selectedAppliance, setSelectedAppliance] = useState('aircon_1hp');
-  const [hours, setHours] = useState(8);
-  const [isRunning, setIsRunning] = useState(false);
-  const [startTime, setStartTime] = useState(null);
-  const [elapsedTime, setElapsedTime] = useState(0);
+  const [activeSessions, setActiveSessions] = useState({});
   const [usageHistory, setUsageHistory] = useState([]);
   const [monthlyBudget, setMonthlyBudget] = useState(3000);
+  const [appliances, setAppliances] = useState([]);
+  const [currentRate, setCurrentRate] = useState({
+    rate: 0,
+    source: "Loading...",
+    isLive: false,
+    status: 'loading'
+  });
 
-  const appliances = {
-    aircon_1hp: { name: 'Air Conditioner 1HP', wattage: 1200 },
-    aircon_2hp: { name: 'Air Conditioner 2HP', wattage: 2400 },
-    refrigerator: { name: 'Refrigerator', wattage: 150 },
-    electric_fan: { name: 'Electric Fan', wattage: 75 },
-    washing_machine: { name: 'Washing Machine', wattage: 800 },
-    microwave: { name: 'Microwave Oven', wattage: 1000 },
-    rice_cooker: { name: 'Rice Cooker', wattage: 300 },
-    tv_32inch: { name: '32" LED TV', wattage: 60 },
-    water_heater: { name: 'Water Heater', wattage: 2500 },
-    desktop_pc: { name: 'Desktop Computer', wattage: 200 },
-  };
-
-  // Timer effect
-  useEffect(() => {
-    let interval = null;
-    if (isRunning && startTime) {
-      interval = setInterval(() => {
-        setElapsedTime(Date.now() - startTime);
-      }, 1000);
-    }
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [isRunning, startTime]);
-
-  // Load data on app start
+  // Load all data on app start
   useEffect(() => {
     loadUsageHistory();
+    fetchElectricityRate();
+    loadAppliances();
   }, []);
 
-  const calculation = calculateCost(appliances[selectedAppliance].wattage, hours);
+  // Multi-timer effect
+  useEffect(() => {
+    const intervals = {};
+    
+    Object.keys(activeSessions).forEach(applianceId => {
+      if (activeSessions[applianceId].isRunning) {
+        intervals[applianceId] = setInterval(() => {
+          setActiveSessions(prev => ({
+            ...prev,
+            [applianceId]: {
+              ...prev[applianceId],
+              elapsedTime: Date.now() - prev[applianceId].startTime
+            }
+          }));
+        }, 1000);
+      }
+    });
 
-  const minutesElapsed = Math.floor(elapsedTime / (1000 * 60));
-  const hoursElapsed = elapsedTime / (1000 * 60 * 60);
-  const liveCost = hoursElapsed * (appliances[selectedAppliance].wattage / 1000) * 12.50;
-  const totalSpentThisMonth = usageHistory.reduce((sum, session) => sum + session.cost, 0);
-  const budgetProgress = (totalSpentThisMonth / monthlyBudget) * 100;
-  const remainingBudget = monthlyBudget - totalSpentThisMonth;
+    return () => {
+      Object.values(intervals).forEach(interval => clearInterval(interval));
+    };
+  }, [activeSessions]);
 
-  // Storage functions
+  const loadAppliances = async () => {
+    const fetchedAppliances = await fetchCommonAppliances();
+    setAppliances(fetchedAppliances);
+  };
+
+  const fetchElectricityRate = async () => {
+    const cached = await loadRateFromStorage();
+    if (cached) {
+      setCurrentRate(cached);
+    }
+    
+    const freshRate = await fetchCurrentMeralcoRate();
+    setCurrentRate(freshRate);
+    
+    if (freshRate.status === 'success') {
+      await saveRateToStorage(freshRate);
+    }
+  };
+
   const loadUsageHistory = async () => {
     try {
       const stored = await AsyncStorage.getItem('usageHistory');
@@ -63,7 +75,7 @@ export default function HomeScreen() {
       console.log('Error loading usage history:', error);
     }
   };
-  
+
   const saveUsageToStorage = async (newHistory) => {
     try {
       await AsyncStorage.setItem('usageHistory', JSON.stringify(newHistory));
@@ -72,115 +84,136 @@ export default function HomeScreen() {
     }
   };
 
-  // Timer functions
-  const startTimer = () => {
-    setStartTime(Date.now());
-    setIsRunning(true);
-    setElapsedTime(0);
+  const startAppliance = (applianceId) => {
+    const appliance = appliances.find(a => a.id === applianceId);
+    setActiveSessions(prev => ({
+      ...prev,
+      [applianceId]: {
+        isRunning: true,
+        startTime: Date.now(),
+        elapsedTime: 0,
+        appliance: appliance
+      }
+    }));
   };
 
-  const stopTimer = () => {
-    setIsRunning(false);
-    saveSession();
-  };
-
-  const resetTimer = () => {
-    setIsRunning(false);
-    setStartTime(null);
-    setElapsedTime(0);
-  };
-
-  const saveSession = () => {
-    if (elapsedTime > 0) {
-      const session = {
-        id: Date.now(),
-        appliance: appliances[selectedAppliance].name,
-        wattage: appliances[selectedAppliance].wattage,
-        duration: minutesElapsed,
-        cost: parseFloat(liveCost.toFixed(2)),
-        timestamp: new Date().toLocaleString(),
-      };
-      const newHistory = [session, ...usageHistory];
-      setUsageHistory(newHistory);
-      saveUsageToStorage(newHistory);
+  const stopAppliance = (applianceId) => {
+    const session = activeSessions[applianceId];
+    if (session && session.elapsedTime > 0) {
+      saveSession(session);
     }
+    
+    setActiveSessions(prev => {
+      const newSessions = { ...prev };
+      delete newSessions[applianceId];
+      return newSessions;
+    });
   };
+
+  const saveSession = (session) => {
+    const minutesElapsed = Math.floor(session.elapsedTime / (1000 * 60));
+    const hoursElapsed = session.elapsedTime / (1000 * 60 * 60);
+    const cost = hoursElapsed * (session.appliance.wattage / 1000) * currentRate.rate;
+    
+    const sessionData = {
+      id: Date.now() + Math.random(),
+      appliance: session.appliance.name,
+      wattage: session.appliance.wattage,
+      duration: minutesElapsed,
+      cost: parseFloat(cost.toFixed(2)),
+      timestamp: new Date().toLocaleString(),
+    };
+    
+    const newHistory = [sessionData, ...usageHistory];
+    setUsageHistory(newHistory);
+    saveUsageToStorage(newHistory);
+  };
+
+  const totalSpentThisMonth = usageHistory.reduce((sum, session) => sum + session.cost, 0);
+  const budgetProgress = (totalSpentThisMonth / monthlyBudget) * 100;
+  const remainingBudget = monthlyBudget - totalSpentThisMonth;
 
   return (
     <ScrollView style={styles.container}>
       <View style={styles.header}>
         <Text style={styles.title}>⚡ Daluyan</Text>
         <Text style={styles.subtitle}>Smart Electricity Cost Estimation</Text>
-      </View>
-
-      <View style={styles.calculator}>
-        <Text style={styles.sectionTitle}>Calculate Cost</Text>
         
-        <Text style={styles.label}>Selected Appliance:</Text>
-        {Object.entries(appliances).map(([key, appliance]) => (
-          <TouchableOpacity
-            key={key}
-            style={[
-              styles.applianceOption,
-              selectedAppliance === key && styles.selectedOption
-            ]}
-            onPress={() => setSelectedAppliance(key)}
-          >
-            <Text style={styles.applianceName}>{appliance.name}</Text>
-            <Text style={styles.applianceWattage}>{appliance.wattage}W</Text>
-          </TouchableOpacity>
-        ))}
-
-        <Text style={styles.label}>Hours: {hours}</Text>
-        <View style={styles.hourSelector}>
-          {[1, 2, 4, 6, 8, 12, 24].map((hour) => (
-            <TouchableOpacity
-              key={hour}
-              style={[
-                styles.hourButton,
-                hours === hour && styles.selectedHour
-              ]}
-              onPress={() => setHours(hour)}
-            >
-              <Text style={styles.hourText}>{hour}h</Text>
-            </TouchableOpacity>
-          ))}
+        <View style={styles.rateDisplay}>
+          <Text style={styles.rateText}>
+            Current Rate: ₱{currentRate.rate}/kWh
+            {currentRate.isLive && <Text style={styles.liveIndicator}> • LIVE</Text>}
+          </Text>
+          <Text style={styles.rateSource}>
+            {currentRate.source} • Updated {currentRate.lastUpdated}
+          </Text>
         </View>
 
-        <Text style={styles.label}>Live Tracking:</Text>
-        <View style={styles.timerSection}>
-          <TouchableOpacity 
-            style={[styles.timerButton, isRunning && styles.stopButton]} 
-            onPress={isRunning ? stopTimer : startTimer}
-          >
-            <Text style={styles.timerButtonText}>
-              {isRunning ? 'STOP' : 'START'} Timer
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity style={styles.resetButton} onPress={resetTimer}>
-            <Text style={styles.resetButtonText}>Reset</Text>
-          </TouchableOpacity>
-        </View>
-
-        {isRunning && (
-          <View style={styles.liveTimer}>
-            <Text style={styles.timerStatus}>
-              Running: {minutesElapsed} minutes
-            </Text>
-            <Text style={styles.liveCostText}>
-              Live Cost: ₱{liveCost.toFixed(2)}
+        {Object.keys(activeSessions).length > 0 && (
+          <View style={styles.totalCostDisplay}>
+            <Text style={styles.totalCostLabel}>Currently Running:</Text>
+            <Text style={styles.totalCostAmount}>
+              ₱{Object.values(activeSessions).reduce((total, session) => {
+                const hoursElapsed = session.elapsedTime / (1000 * 60 * 60);
+                const cost = hoursElapsed * (session.appliance.wattage / 1000) * currentRate.rate;
+                return total + cost;
+              }, 0).toFixed(2)}
             </Text>
           </View>
         )}
+      </View>
 
-        <View style={styles.result}>
-          <Text style={styles.costText}>₱{calculation.cost}</Text>
-          <Text style={styles.details}>
-            {calculation.kwhConsumed} kWh × ₱12.50 = ₱{calculation.cost}
-          </Text>
-          <Text style={styles.details}>Estimated for {hours} hours</Text>
-        </View>
+      <View style={styles.calculator}>
+        <Text style={styles.sectionTitle}>Track Appliances</Text>
+
+        {appliances.map((appliance) => {
+          const session = activeSessions[appliance.id];
+          const isRunning = session?.isRunning || false;
+          const elapsedTime = session?.elapsedTime || 0;
+          const minutesElapsed = Math.floor(elapsedTime / (1000 * 60));
+          const hoursElapsed = elapsedTime / (1000 * 60 * 60);
+          const liveCost = hoursElapsed * (appliance.wattage / 1000) * currentRate.rate;
+
+          return (
+            <View key={appliance.id} style={styles.applianceCard}>
+              <View style={styles.applianceHeader}>
+                <View style={styles.applianceInfo}>
+                  <Text style={styles.applianceName}>{appliance.name}</Text>
+                  <Text style={styles.applianceWattage}>{appliance.wattage}W</Text>
+                </View>
+                
+                <View style={styles.buttonContainer}>
+                  <TouchableOpacity 
+                    style={[styles.runButton, isRunning && styles.runButtonActive]}
+                    onPress={() => startAppliance(appliance.id)}
+                    disabled={isRunning}
+                  >
+                    <Text style={[styles.buttonText, isRunning && styles.buttonTextActive]}>
+                      Run
+                    </Text>
+                  </TouchableOpacity>
+                  
+                  <TouchableOpacity 
+                    style={[styles.stopButton, !isRunning && styles.stopButtonDisabled]}
+                    onPress={() => stopAppliance(appliance.id)}
+                    disabled={!isRunning}
+                  >
+                    <Text style={[styles.buttonText, !isRunning && styles.buttonTextDisabled]}>
+                      Stop
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {isRunning && (
+                <View style={styles.runningStatus}>
+                  <Text style={styles.statusText}>Running: {minutesElapsed} min</Text>
+                  <Text style={styles.statusCost}>Cost: ₱{liveCost.toFixed(2)}</Text>
+                </View>
+              )}
+            </View>
+          );
+        })}
 
         <View style={styles.budgetSection}>
           <Text style={styles.sectionTitle}>Monthly Budget</Text>
@@ -196,21 +229,6 @@ export default function HomeScreen() {
             ₱{remainingBudget.toFixed(2)} remaining
           </Text>
         </View>
-
-        {usageHistory.length > 0 && (
-          <View style={styles.historySection}>
-            <Text style={styles.sectionTitle}>Recent Usage</Text>
-            {usageHistory.slice(0, 3).map((session) => (
-              <View key={session.id} style={styles.historyItem}>
-                <Text style={styles.historyAppliance}>{session.appliance}</Text>
-                <Text style={styles.historyDetails}>
-                  {session.duration} min • ₱{session.cost}
-                </Text>
-                <Text style={styles.historyTime}>{session.timestamp}</Text>
-              </View>
-            ))}
-          </View>
-        )}
       </View>
     </ScrollView>
   );
@@ -236,6 +254,46 @@ const styles = StyleSheet.create({
     color: '#64748b',
     marginTop: 5,
   },
+  rateDisplay: {
+    marginTop: 10,
+    padding: 8,
+    backgroundColor: '#f0f9ff',
+    borderRadius: 6,
+    alignItems: 'center',
+  },
+  rateText: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: '#1f2937',
+  },
+  liveIndicator: {
+    color: '#10b981',
+    fontSize: 12,
+  },
+  rateSource: {
+    fontSize: 12,
+    color: '#64748b',
+    marginTop: 2,
+  },
+  totalCostDisplay: {
+    marginTop: 10,
+    padding: 12,
+    backgroundColor: '#fef2f2',
+    borderRadius: 8,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  totalCostLabel: {
+    fontSize: 14,
+    color: '#991b1b',
+    fontWeight: '500',
+  },
+  totalCostAmount: {
+    fontSize: 18,
+    color: '#dc2626',
+    fontWeight: 'bold',
+  },
   calculator: {
     margin: 20,
     padding: 20,
@@ -246,119 +304,88 @@ const styles = StyleSheet.create({
     fontSize: 20,
     fontWeight: '600',
     marginBottom: 15,
+    color: '#1f2937',
   },
-  label: {
-    fontSize: 16,
-    fontWeight: '500',
-    marginTop: 15,
-    marginBottom: 10,
-  },
-  applianceOption: {
-    padding: 12,
-    marginVertical: 5,
+  applianceCard: {
+    marginBottom: 12,
+    padding: 16,
     backgroundColor: '#f8fafc',
-    borderRadius: 8,
-    borderWidth: 2,
-    borderColor: 'transparent',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
   },
-  selectedOption: {
-    borderColor: '#2563eb',
-    backgroundColor: '#eff6ff',
+  applianceHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  applianceInfo: {
+    flex: 1,
   },
   applianceName: {
     fontSize: 16,
-    fontWeight: '500',
+    fontWeight: '600',
+    color: '#1f2937',
   },
   applianceWattage: {
     fontSize: 14,
     color: '#64748b',
+    marginTop: 2,
   },
-  hourSelector: {
+  buttonContainer: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     gap: 8,
-    marginTop: 10,
   },
-  hourButton: {
-    paddingHorizontal: 12,
+  runButton: {
+    paddingHorizontal: 16,
     paddingVertical: 8,
-    backgroundColor: '#f8fafc',
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: '#e2e8f0',
-  },
-  selectedHour: {
-    backgroundColor: '#2563eb',
-    borderColor: '#2563eb',
-  },
-  hourText: {
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  timerSection: {
-    flexDirection: 'row',
-    gap: 10,
-    marginVertical: 10,
-  },
-  timerButton: {
-    flex: 1,
     backgroundColor: '#10b981',
-    padding: 15,
-    borderRadius: 8,
+    borderRadius: 20,
+    minWidth: 60,
     alignItems: 'center',
+  },
+  runButtonActive: {
+    backgroundColor: '#059669',
   },
   stopButton: {
+    paddingHorizontal: 16,
+    paddingVertical: 8,
     backgroundColor: '#dc2626',
-  },
-  timerButtonText: {
-    color: 'white',
-    fontWeight: 'bold',
-    fontSize: 16,
-  },
-  resetButton: {
-    backgroundColor: '#6b7280',
-    padding: 15,
-    borderRadius: 8,
-    alignItems: 'center',
-    minWidth: 80,
-  },
-  resetButtonText: {
-    color: 'white',
-    fontWeight: 'bold',
-  },
-  liveTimer: {
-    backgroundColor: '#eff6ff',
-    padding: 12,
-    borderRadius: 8,
-    marginVertical: 10,
+    borderRadius: 20,
+    minWidth: 60,
     alignItems: 'center',
   },
-  timerStatus: {
-    color: '#10b981',
+  stopButtonDisabled: {
+    backgroundColor: '#d1d5db',
+  },
+  buttonText: {
+    color: 'white',
+    fontSize: 14,
     fontWeight: '500',
   },
-  liveCostText: {
-    fontSize: 20,
-    fontWeight: 'bold',
-    color: '#dc2626',
-    marginTop: 5,
+  buttonTextActive: {
+    color: 'white',
   },
-  result: {
-    marginTop: 20,
-    padding: 15,
-    backgroundColor: '#f8fafc',
-    borderRadius: 8,
-    alignItems: 'center',
+  buttonTextDisabled: {
+    color: '#9ca3af',
   },
-  costText: {
-    fontSize: 28,
-    fontWeight: 'bold',
-    color: '#dc2626',
+  runningStatus: {
+    marginTop: 12,
+    padding: 8,
+    backgroundColor: '#eff6ff',
+    borderRadius: 6,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
   },
-  details: {
+  statusText: {
+    color: '#2563eb',
     fontSize: 14,
-    color: '#64748b',
-    marginTop: 5,
+    fontWeight: '500',
+  },
+  statusCost: {
+    color: '#dc2626',
+    fontSize: 14,
+    fontWeight: 'bold',
   },
   budgetSection: {
     marginTop: 20,
@@ -388,33 +415,5 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#059669',
     marginTop: 5,
-  },
-  historySection: {
-    marginTop: 20,
-    paddingTop: 20,
-    borderTopWidth: 1,
-    borderTopColor: '#e2e8f0',
-  },
-  historyItem: {
-    backgroundColor: '#f8fafc',
-    padding: 12,
-    borderRadius: 8,
-    marginBottom: 8,
-  },
-  historyAppliance: {
-    fontSize: 16,
-    fontWeight: '500',
-    color: '#1f2937',
-  },
-  historyDetails: {
-    fontSize: 14,
-    color: '#dc2626',
-    fontWeight: '500',
-    marginTop: 2,
-  },
-  historyTime: {
-    fontSize: 12,
-    color: '#64748b',
-    marginTop: 2,
   },
 });
